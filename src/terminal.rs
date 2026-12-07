@@ -145,6 +145,23 @@ struct ProgramPadding {
     /// The chosen cell background, or no dominant color.
     choice: Option<Option<Rgb>>,
     background: Option<Rgb>,
+    repaint: Option<ResizeRepaint>,
+}
+
+struct ResizeRepaint {
+    /// Only this top-left rectangle survived all resizes since the last repaint.
+    preserved: (u16, u16),
+    resized_rows: Vec<Rc<Vec<vt::Cell>>>,
+    completed_holds: u64,
+    deadline: Instant,
+    wake: Option<Task<()>>,
+}
+
+impl ResizeRepaint {
+    fn rows_repainted(&self, frame: &vt::Frame) -> bool {
+        frame.rows.len() == self.resized_rows.len()
+            && frame.rows.iter().zip(&self.resized_rows).all(|(current, resized)| !Rc::ptr_eq(current, resized))
+    }
 }
 
 /// What the canvas closures need, shared outside the entity so prepaint can resize.
@@ -319,6 +336,16 @@ impl Grid {
             return None;
         }
         let frame = self.vt.frame();
+        if let Some(repaint) = &padding.repaint {
+            if frame.alt_screen
+                && Instant::now() < repaint.deadline
+                && self.vt.completed_render_holds() == repaint.completed_holds
+                && !repaint.rows_repainted(&frame)
+            {
+                return Some(frame);
+            }
+            padding.repaint = None;
+        }
         padding.choice = frame.alt_screen.then(|| padding_background(&frame, padding.choice)).flatten();
         padding.background = match padding.choice {
             Some(Some(color)) => Some(color),
@@ -346,11 +373,28 @@ impl Grid {
 
     fn resize_vt(&mut self, cols: u16, rows: u16) -> bool {
         let dev = device_cell(self.cell, self.scale);
-        if (cols, rows) == (self.vt.cols, self.vt.rows) && dev == self.vt_cell {
+        let old_size = (self.vt.cols, self.vt.rows);
+        if (cols, rows) == old_size && dev == self.vt_cell {
             return false;
         }
         self.vt_cell = dev;
         self.vt.resize(cols, rows, dev.0, dev.1);
+        if let Some(padding) = &mut self.padding
+            && (cols, rows) != old_size
+        {
+            let (width, height) = padding.repaint.take().map_or(old_size, |repaint| repaint.preserved);
+            // A crop already has valid cells; only newly exposed cells need a fill.
+            if (cols > width || rows > height) && self.vt.alt_screen() && matches!(padding.choice, Some(Some(_))) {
+                padding.repaint = Some(ResizeRepaint {
+                    preserved: (width.min(cols), height.min(rows)),
+                    // Output can follow a streamed resize in the same batch, before prepaint.
+                    resized_rows: self.vt.frame().rows,
+                    completed_holds: self.vt.completed_render_holds(),
+                    deadline: Instant::now() + vt::MAX_HOLD,
+                    wake: None,
+                });
+            }
+        }
         true
     }
 
@@ -488,6 +532,9 @@ impl TerminalView {
             // The core repaints the whole screen (and history) on attach.
             let cell = device_cell(g.cell, g.scale);
             g.vt = Vt::new(cols, rows);
+            if let Some(padding) = &mut g.padding {
+                padding.repaint = None;
+            }
             g.vt.resize(cols, rows, cell.0, cell.1);
             if self.search_open {
                 g.vt.start_search(&self.search_query);
@@ -754,8 +801,14 @@ impl TerminalView {
         if self.on_screen_this_frame() {
             if size_changed {
                 cx.notify();
-            } else if self.grid.borrow_mut().vt.shows_change() {
-                self.redraw_soon(cx);
+            } else {
+                let mut grid = self.grid.borrow_mut();
+                // A synchronized frame can finish without changing any rows.
+                let sync_finished = grid.padding.as_ref().and_then(|padding| padding.repaint.as_ref())
+                    .is_some_and(|repaint| grid.vt.completed_render_holds() != repaint.completed_holds);
+                if sync_finished || grid.vt.shows_change() {
+                    self.redraw_soon(cx);
+                }
             }
         }
         open
@@ -2863,7 +2916,9 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     let spare = (f32::from(bounds.size.height) - 2.0 * pad_y - f32::from(cell.height) * g.vt.rows as f32).max(0.0);
     let scale = window.scale_factor();
     let frame = frame.unwrap_or_else(|| g.vt.frame());
-    let padding = g.padding.as_ref().filter(|_| frame.alt_screen).map(|padding| padding.choice.flatten());
+    let padding = g.padding.as_ref().filter(|_| frame.alt_screen);
+    let preserved = padding.and_then(|padding| padding.repaint.as_ref()).map(|repaint| repaint.preserved);
+    let padding = padding.map(|padding| padding.choice.flatten());
     let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
     let origin = bounds.origin + point(px(pad_x), px(pad_y + (spare / 2.0).floor()));
     let origin = point(snap(origin.x), snap(origin.y));
@@ -2928,6 +2983,21 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
         let cols = frame.rows.first().map_or(0, |row| row.len());
         let grid_end = at(cols, frame.rows.len());
         let (left, right, top, bottom) = (pane.left(), pane.right(), pane.top(), pane.bottom());
+        if let (Some((width, height)), Some(color)) = (preserved, padding_base) {
+            // Fill the margins and the new rows/columns under the normal cell
+            // backgrounds. Default cells inside the old grid still use frame.bg.
+            let preserved_end = at(width.into(), height.into());
+            for (a, b) in [
+                (pane.origin, point(right, origin.y)),
+                (point(left, origin.y), point(origin.x, preserved_end.y)),
+                (point(preserved_end.x, origin.y), point(right, preserved_end.y)),
+                (point(left, preserved_end.y), pane.bottom_right()),
+            ] {
+                if a.x < b.x && a.y < b.y {
+                    window.paint_quad(fill(snap_box(Bounds::from_corners(a, b)).intersect(&pane), hsla(color)));
+                }
+            }
+        }
         padding_runs(&frame, padding_base, |edge, run, color| {
             let (start, end) = (run.start, run.end);
             let (a, b) = match edge {
@@ -3411,7 +3481,7 @@ impl Render for TerminalView {
             }))
             .child(
                 canvas(
-                    move |bounds, window, _cx| {
+                    move |bounds, window, cx| {
                         let (cols, rows) = grid_size(bounds.size, cell);
                         let mut grid = grid.borrow_mut();
                         grid.fit(cols, rows, cell, window.scale_factor());
@@ -3432,7 +3502,18 @@ impl Render for TerminalView {
                                 content.size.height = (cell.height * f32::from(grid.vt.rows) + px(2.0 * pad_y)).min(bounds.size.height);
                             }
                         }
-                        (grid.frame_for_padding(), content, foreign)
+                        let frame = grid.frame_for_padding();
+                        if let Some(repaint) = grid.padding.as_mut().and_then(|padding| padding.repaint.as_mut())
+                            && repaint.wake.is_none()
+                        {
+                            let view = fit_view.clone();
+                            let timer = cx.background_executor().timer(repaint.deadline.saturating_duration_since(Instant::now()));
+                            repaint.wake = Some(cx.spawn(async move |cx| {
+                                timer.await;
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            }));
+                        }
+                        (frame, content, foreign)
                     },
                     move |bounds, (frame, content, foreign), window, cx| {
                         window.with_content_mask(Some(ContentMask { bounds: content }), |window| {
