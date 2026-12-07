@@ -1,5 +1,5 @@
 use super::{GridEdge, Rgb, Stream, TerminalView, hsla, padding_background, padding_runs, vt};
-use gpui::{Entity, TestAppContext, px, size};
+use gpui::{AppContext, Entity, TestAppContext, px, size};
 use GridEdge::*;
 use std::rc::Rc;
 
