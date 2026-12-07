@@ -724,7 +724,7 @@ const SYNC_OUTPUT: GhosttyMode = 2026;
 /// On from the start, as in Ghostty: VS16 makes ✍️ two cells wide and in color.
 const GRAPHEME_CLUSTER: GhosttyMode = 2027;
 const BRACKETED_PASTE: GhosttyMode = 2004;
-const MAX_HOLD: Duration = Duration::from_millis(1000);
+pub(crate) const MAX_HOLD: Duration = Duration::from_millis(1000);
 const SCROLLBACK_MAX_LINES: usize = 10_000;
 // Bound memory per terminal; wide or heavily styled rows may hit this first.
 const SCROLLBACK_MAX_BYTES: usize = 10_000_000;
@@ -1537,7 +1537,10 @@ impl Vt {
         self.cols = cols;
         self.rows = rows;
         self.shared.size = GhosttySizeReportSize { rows, columns: cols, cell_width: cell_w.max(1), cell_height: cell_h.max(1) };
+        let completed_holds = self.shared.completed_holds;
         unsafe { ghostty_terminal_resize(self.term, cols, rows, cell_w.max(1), cell_h.max(1)) };
+        // Ghostty ends a synchronized frame on resize. That is not a program repaint.
+        self.shared.completed_holds = completed_holds;
         self.feed_search();
     }
 

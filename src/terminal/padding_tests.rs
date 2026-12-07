@@ -30,7 +30,7 @@ fn blue_terminal(cx: &mut TestAppContext) -> Entity<TerminalView> {
 }
 
 #[gpui::test]
-fn local_resize_keeps_padding_and_marks_new_cells_until_output(cx: &mut TestAppContext) {
+fn local_resize_keeps_padding_through_partial_updates_until_a_full_redraw(cx: &mut TestAppContext) {
     let view = blue_terminal(cx);
     view.update(cx, |view, cx| {
         let cell = size(px(9.), px(18.));
@@ -51,7 +51,31 @@ fn local_resize_keeps_padding_and_marks_new_cells_until_output(cx: &mut TestAppC
         }
         assert_eq!(view.program_background(), BASE);
 
+        for row in [1, 2] {
+            view.ingest_test_output(format!("\x1b[{row};1H\x1b[48;2;173;55;79m\x1b[2K\x1b[0m").as_bytes(), cx);
+            let frame = view.grid.borrow_mut().frame_for_padding().unwrap();
+            assert_eq!(frame.rows[row - 1][0].bg, RED);
+            assert_eq!(view.program_background(), BASE);
+            assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_some());
+        }
+
         view.ingest_test_output(PAINT_RED, cx);
+        view.grid.borrow_mut().frame_for_padding().unwrap();
+        assert_eq!(view.program_background(), RED);
+        assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_none());
+    });
+}
+
+#[gpui::test]
+fn streamed_resize_recognizes_a_full_redraw_in_the_same_batch(cx: &mut TestAppContext) {
+    let view = blue_terminal(cx);
+    view.update(cx, |view, cx| {
+        view.grid.borrow_mut().size_control = true;
+        assert!(view.ingest([
+            Stream::SizeControl { cols: 20, rows: 6, leads: true },
+            Stream::Data(PAINT_RED.to_vec()),
+        ], cx));
+
         view.grid.borrow_mut().frame_for_padding().unwrap();
         assert_eq!(view.program_background(), RED);
         assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_none());
@@ -86,9 +110,9 @@ fn streamed_resize_releases_padding_at_the_first_sync_end(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn resize_hold_expires_and_does_not_follow_the_terminal_back_to_the_shell(cx: &mut TestAppContext) {
+fn resize_hold_expires_at_the_render_hold_deadline(cx: &mut TestAppContext) {
     let view = blue_terminal(cx);
-    view.update(cx, |view, cx| {
+    view.update(cx, |view, _| {
         let cell = size(px(9.), px(18.));
         view.fit(20, 12, cell, 1.);
         view.fit(8, 5, cell, 1.);
@@ -103,15 +127,33 @@ fn resize_hold_expires_and_does_not_follow_the_terminal_back_to_the_shell(cx: &m
             assert!(grid.padding.as_ref().unwrap().repaint.is_none());
         }
         assert_eq!(view.program_background(), None);
+    });
+}
 
-        view.ingest_test_output(PAINT_BLUE, cx);
-        view.grid.borrow_mut().frame_for_padding().unwrap();
-        view.fit(30, 12, cell, 1.);
+#[gpui::test]
+fn resize_hold_does_not_follow_the_terminal_back_to_the_shell(cx: &mut TestAppContext) {
+    let view = blue_terminal(cx);
+    view.update(cx, |view, cx| {
+        let cell = size(px(9.), px(18.));
+        view.fit(20, 12, cell, 1.);
         assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_some());
         view.ingest_test_output(b"\x1b[?1049l", cx);
         assert!(!view.grid.borrow_mut().frame_for_padding().unwrap().alt_screen);
         assert_eq!(view.program_background(), None);
         view.fit(40, 12, cell, 1.);
+        assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_none());
+    });
+}
+
+#[gpui::test]
+fn resize_does_not_hold_an_osc_11_background(cx: &mut TestAppContext) {
+    let view = blue_terminal(cx);
+    view.update(cx, |view, cx| {
+        view.ingest_test_output(b"\x1b]11;#185795\x07\x1b[2J", cx);
+        view.grid.borrow_mut().frame_for_padding().unwrap();
+        assert_eq!(view.grid.borrow().padding.as_ref().unwrap().choice, Some(None));
+
+        view.fit(20, 12, size(px(9.), px(18.)), 1.);
         assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_none());
     });
 }

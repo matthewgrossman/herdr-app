@@ -148,22 +148,19 @@ struct ProgramPadding {
     repaint: Option<ResizeRepaint>,
 }
 
-const RESIZE_REPAINT_TIMEOUT: Duration = Duration::from_millis(120);
-
 struct ResizeRepaint {
     /// Only this top-left rectangle survived all resizes since the last repaint.
     preserved: (u16, u16),
+    resized_rows: Vec<Rc<Vec<vt::Cell>>>,
     completed_holds: u64,
-    received_output: bool,
     deadline: Instant,
     wake: Option<Task<()>>,
 }
 
 impl ResizeRepaint {
-    fn output_ready(&self, vt: &Vt) -> bool {
-        // A stream read can end one synchronized frame and start another.
-        self.received_output
-            && (vt.render_hold_deadline().is_none() || vt.completed_render_holds() != self.completed_holds)
+    fn rows_repainted(&self, frame: &vt::Frame) -> bool {
+        frame.rows.len() == self.resized_rows.len()
+            && frame.rows.iter().zip(&self.resized_rows).all(|(current, resized)| !Rc::ptr_eq(current, resized))
     }
 }
 
@@ -340,7 +337,11 @@ impl Grid {
         }
         let frame = self.vt.frame();
         if let Some(repaint) = &padding.repaint {
-            if frame.alt_screen && Instant::now() < repaint.deadline && !repaint.output_ready(&self.vt) {
+            if frame.alt_screen
+                && Instant::now() < repaint.deadline
+                && self.vt.completed_render_holds() == repaint.completed_holds
+                && !repaint.rows_repainted(&frame)
+            {
                 return Some(frame);
             }
             padding.repaint = None;
@@ -383,13 +384,13 @@ impl Grid {
         {
             let (width, height) = padding.repaint.take().map_or(old_size, |repaint| repaint.preserved);
             // A crop already has valid cells; only newly exposed cells need a fill.
-            if (cols > width || rows > height) && self.vt.alt_screen() && padding.background.is_some() {
+            if (cols > width || rows > height) && self.vt.alt_screen() && matches!(padding.choice, Some(Some(_))) {
                 padding.repaint = Some(ResizeRepaint {
                     preserved: (width.min(cols), height.min(rows)),
-                    // libghostty ends any in-progress synchronized frame on resize.
+                    // Output can follow a streamed resize in the same batch, before prepaint.
+                    resized_rows: self.vt.frame().rows,
                     completed_holds: self.vt.completed_render_holds(),
-                    received_output: false,
-                    deadline: Instant::now() + RESIZE_REPAINT_TIMEOUT,
+                    deadline: Instant::now() + vt::MAX_HOLD,
                     wake: None,
                 });
             }
@@ -531,7 +532,9 @@ impl TerminalView {
             // The core repaints the whole screen (and history) on attach.
             let cell = device_cell(g.cell, g.scale);
             g.vt = Vt::new(cols, rows);
-            g.padding = g.padding.as_ref().map(|_| ProgramPadding::default());
+            if let Some(padding) = &mut g.padding {
+                padding.repaint = None;
+            }
             g.vt.resize(cols, rows, cell.0, cell.1);
             if self.search_open {
                 g.vt.start_search(&self.search_query);
@@ -726,9 +729,6 @@ impl TerminalView {
                     Stream::Data(bytes) => {
                         g.vt.allow_clipboard_write(crate::settings::get().clipboard_write);
                         g.vt.write(&bytes);
-                        if let Some(repaint) = g.padding.as_mut().and_then(|padding| padding.repaint.as_mut()) {
-                            repaint.received_output |= !bytes.is_empty();
-                        }
                         let [clipboard, primary] = g.vt.take_clipboard();
                         if let Some(text) = clipboard {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -803,9 +803,10 @@ impl TerminalView {
                 cx.notify();
             } else {
                 let mut grid = self.grid.borrow_mut();
-                let repainted = grid.padding.as_ref().and_then(|padding| padding.repaint.as_ref())
-                    .is_some_and(|repaint| repaint.output_ready(&grid.vt));
-                if repainted || grid.vt.shows_change() {
+                // A synchronized frame can finish without changing any rows.
+                let sync_finished = grid.padding.as_ref().and_then(|padding| padding.repaint.as_ref())
+                    .is_some_and(|repaint| grid.vt.completed_render_holds() != repaint.completed_holds);
+                if sync_finished || grid.vt.shows_change() {
                     self.redraw_soon(cx);
                 }
             }
