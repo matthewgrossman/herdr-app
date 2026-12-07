@@ -1,4 +1,5 @@
-use super::{GridEdge, Rgb, hsla, padding_runs, vt};
+use super::{GridEdge, Rgb, Stream, TerminalView, hsla, padding_background, padding_runs, vt};
+use gpui::{Entity, TestAppContext, px, size};
 use GridEdge::*;
 use std::rc::Rc;
 
@@ -12,6 +13,108 @@ const GREEN: Color = Some(Rgb(23, 137, 92));
 const YELLOW: Color = Some(Rgb(232, 174, 59));
 
 const EDGES: [GridEdge; 4] = [Top, Bottom, Left, Right];
+
+const PAINT_BLUE: &[u8] = b"\x1b[48;2;24;87;149m\x1b[2J\x1b[0m";
+const PAINT_RED: &[u8] = b"\x1b[48;2;173;55;79m\x1b[2J\x1b[0m";
+
+fn blue_terminal(cx: &mut TestAppContext) -> Entity<TerminalView> {
+    let view = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (10, 6), cx));
+    cx.update(|cx| TerminalView::set_padding_extension(&view, true, cx));
+    view.update(cx, |view, cx| {
+        view.ingest_test_output(b"\x1b[?1049h", cx);
+        view.ingest_test_output(PAINT_BLUE, cx);
+        view.grid.borrow_mut().frame_for_padding().unwrap();
+        assert_eq!(view.program_background(), BASE);
+    });
+    view
+}
+
+#[gpui::test]
+fn local_resize_keeps_padding_and_marks_new_cells_until_output(cx: &mut TestAppContext) {
+    let view = blue_terminal(cx);
+    view.update(cx, |view, cx| {
+        let cell = size(px(9.), px(18.));
+        view.fit(10, 6, cell, 2.);
+        assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_none());
+
+        view.fit(20, 12, cell, 2.);
+        {
+            let mut grid = view.grid.borrow_mut();
+            let frame = grid.frame_for_padding().unwrap();
+            // The unmodified resized VT still has default cells and would lose the vote.
+            assert_eq!(frame.rows[0][10].bg, None);
+            assert_eq!(frame.rows[6][0].bg, None);
+            assert_eq!(padding_background(&frame, Some(BASE)), None);
+            let padding = grid.padding.as_ref().unwrap();
+            assert_eq!(padding.repaint.as_ref().unwrap().preserved, (10, 6));
+            assert_eq!(padding.choice, Some(BASE));
+        }
+        assert_eq!(view.program_background(), BASE);
+
+        view.ingest_test_output(PAINT_RED, cx);
+        view.grid.borrow_mut().frame_for_padding().unwrap();
+        assert_eq!(view.program_background(), RED);
+        assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_none());
+    });
+}
+
+#[gpui::test]
+fn streamed_resize_releases_padding_at_the_first_sync_end(cx: &mut TestAppContext) {
+    let view = blue_terminal(cx);
+    view.update(cx, |view, cx| {
+        view.grid.borrow_mut().size_control = true;
+        view.fit(20, 6, size(px(9.), px(18.)), 1.);
+        assert_eq!(view.dimensions(), (10, 6));
+        assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_none());
+        assert!(view.ingest([Stream::SizeControl { cols: 20, rows: 6, leads: true }], cx));
+
+        view.ingest_test_output(b"\x1b[?20", cx);
+        view.ingest_test_output(b"26h", cx);
+        view.ingest_test_output(PAINT_RED, cx);
+        let frame = view.grid.borrow_mut().frame_for_padding().unwrap();
+        assert_eq!(frame.rows[0][0].bg, BASE);
+        assert_eq!(view.program_background(), BASE);
+
+        // A second synchronized update can start in the same read that ended the first.
+        view.ingest_test_output(b"\x1b[?2026l\x1b[?2026h", cx);
+        view.ingest_test_output(PAINT_BLUE, cx);
+        let frame = view.grid.borrow_mut().frame_for_padding().unwrap();
+        assert_eq!(frame.rows[0][0].bg, RED);
+        assert_eq!(view.program_background(), RED);
+        assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_none());
+    });
+}
+
+#[gpui::test]
+fn resize_hold_expires_and_does_not_follow_the_terminal_back_to_the_shell(cx: &mut TestAppContext) {
+    let view = blue_terminal(cx);
+    view.update(cx, |view, cx| {
+        let cell = size(px(9.), px(18.));
+        view.fit(20, 12, cell, 1.);
+        view.fit(8, 5, cell, 1.);
+        assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_none());
+        view.fit(20, 12, cell, 1.);
+        {
+            let mut grid = view.grid.borrow_mut();
+            let repaint = grid.padding.as_mut().unwrap().repaint.as_mut().unwrap();
+            assert_eq!(repaint.preserved, (8, 5));
+            repaint.deadline = std::time::Instant::now();
+            grid.frame_for_padding().unwrap();
+            assert!(grid.padding.as_ref().unwrap().repaint.is_none());
+        }
+        assert_eq!(view.program_background(), None);
+
+        view.ingest_test_output(PAINT_BLUE, cx);
+        view.grid.borrow_mut().frame_for_padding().unwrap();
+        view.fit(30, 12, cell, 1.);
+        assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_some());
+        view.ingest_test_output(b"\x1b[?1049l", cx);
+        assert!(!view.grid.borrow_mut().frame_for_padding().unwrap().alt_screen);
+        assert_eq!(view.program_background(), None);
+        view.fit(40, 12, cell, 1.);
+        assert!(view.grid.borrow().padding.as_ref().unwrap().repaint.is_none());
+    });
+}
 
 fn strips(screen: &Screen, base: Color) -> [Vec<Color>; 4] {
     let frame = vt::Frame {

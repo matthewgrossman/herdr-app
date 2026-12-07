@@ -194,6 +194,7 @@ struct Shared {
     captured_alt: bool,
     size: GhosttySizeReportSize,
     held_since: Option<Instant>,
+    completed_holds: u64,
     title_changed: bool,
     /// Replies the terminal writes back to the program (e.g. kitty graphics acks).
     replies: Vec<u8>,
@@ -701,6 +702,7 @@ unsafe extern "C" fn on_render_hold(term: GhosttyTerminal, userdata: *mut c_void
         shared.held_since = Some(Instant::now());
     } else {
         shared.held_since = None;
+        shared.completed_holds += 1;
     }
 }
 
@@ -752,7 +754,7 @@ impl Vt {
             ok(ghostty_mouse_event_new(std::ptr::null(), &mut mouse_event), "mouse_event_new");
 
             install_png_decoder();
-            let mut shared = Box::new(Shared { state, captured_alt: false, size: GhosttySizeReportSize { rows: rows.max(1), columns: cols.max(1), cell_width: 0, cell_height: 0 }, held_since: None, title_changed: false, replies: Vec::new(), core_size_reports: false, clipboard_write: true, clipboard: [None, None] });
+            let mut shared = Box::new(Shared { state, captured_alt: false, size: GhosttySizeReportSize { rows: rows.max(1), columns: cols.max(1), cell_width: 0, cell_height: 0 }, held_since: None, completed_holds: 0, title_changed: false, replies: Vec::new(), core_size_reports: false, clipboard_write: true, clipboard: [None, None] });
             let ud = &mut *shared as *mut Shared as *const c_void;
             ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_USERDATA, ud);
             let hold: GhosttyTerminalRenderHoldFn = Some(on_render_hold);
@@ -1834,6 +1836,10 @@ impl Vt {
 
     pub fn render_hold_deadline(&self) -> Option<Instant> {
         self.shared.held_since.map(|since| since + MAX_HOLD)
+    }
+
+    pub(crate) fn completed_render_holds(&self) -> u64 {
+        self.shared.completed_holds
     }
 
     /// Updates the render state (respecting synchronized output) and reads one frame.
